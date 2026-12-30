@@ -6,24 +6,56 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Models\Wallet;
 use App\Models\WalletTransaction;
+use App\Services\LedgerService;
+use App\Services\WalletService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Validation\ValidationException;
 
 class WalletController extends Controller
 {
+    public function __construct(private readonly WalletService $wallets) {}
+
     public function transactions(Request $request): JsonResponse
     {
+        $request->validate([
+            'kind' => ['nullable', 'in:sent,received,deposit,bill'],
+            'category' => ['nullable', 'string', 'max:16'],
+            'q' => ['nullable', 'string', 'max:80'],
+            'limit' => ['nullable', 'integer', 'min:1', 'max:100'],
+        ]);
+
         $wallet = $this->walletFor($request->user());
 
-        return response()->json([
-            'transactions' => $wallet->transactions()
-                ->latest('id')
-                ->limit(100)
-                ->get()
-                ->map(fn (WalletTransaction $transaction) => $this->serialize($transaction)),
-        ]);
+        $transactions = $wallet->transactions()
+            ->when($request->filled('kind'), fn ($query) => $query->where('kind', $request->query('kind')))
+            ->when($request->filled('category'), fn ($query) => $query->where('category', $request->query('category')))
+            ->when($request->filled('q'), function ($query) use ($request): void {
+                $term = '%'.$request->query('q').'%';
+                $query->where(fn ($inner) => $inner->where('title', 'like', $term)->orWhere('detail', 'like', $term));
+            })
+            ->latest('id')
+            ->limit((int) $request->query('limit', 100))
+            ->get()
+            ->map(fn (WalletTransaction $transaction) => $this->serialize($transaction));
+
+        return response()->json(['transactions' => $transactions]);
+    }
+
+    public function show(Request $request, string $transaction): JsonResponse
+    {
+        $id = preg_match('/^TX-(\d+)$/i', $transaction, $matches) === 1
+            ? (int) $matches[1]
+            : (int) $transaction;
+
+        $record = WalletTransaction::query()->whereKey($id)->first();
+
+        $wallet = $this->walletFor($request->user());
+
+        if ($record === null || $record->wallet_id !== $wallet->id) {
+            abort(404);
+        }
+
+        return response()->json(['transaction' => $this->serialize($record)]);
     }
 
     public function deposit(Request $request): JsonResponse
@@ -34,15 +66,24 @@ class WalletController extends Controller
             'amount' => ['required', 'integer', 'min:1000', 'max:5000000'],
         ]);
 
-        return $this->recordMovement(
+        $amount = (int) $data['amount'];
+
+        $transaction = $this->wallets->credit(
             $request->user(),
-            'deposit',
-            'Wallet top-up',
-            $data['provider'].' · Sandbox top-up',
-            (int) $data['amount'],
-            0,
-            true,
+            $amount,
+            [
+                'kind' => 'deposit',
+                'category' => 'top_up',
+                'title' => 'Wallet top-up',
+                'detail' => $data['provider'].' · Sandbox top-up',
+            ],
+            [['account' => LedgerService::PROVIDER_CLEARING, 'side' => 'DEBIT', 'amount' => $amount]],
+            'wallet.deposit',
+            null,
+            'Sandbox top-up',
         );
+
+        return $this->movementResponse($request->user(), $transaction, 201);
     }
 
     public function transfer(Request $request): JsonResponse
@@ -61,15 +102,27 @@ class WalletController extends Controller
             : min(1200, max(50, (int) round($amount / 100)));
         $destinationType = $data['channel'] === 'bank' ? 'Bank transfer' : 'Mobile wallet';
 
-        return $this->recordMovement(
+        $counters = [['account' => LedgerService::PAYOUT_CLEARING, 'side' => 'CREDIT', 'amount' => $amount]];
+
+        if ($fee > 0) {
+            $counters[] = ['account' => LedgerService::REVENUE_PLATFORM, 'side' => 'CREDIT', 'amount' => $fee];
+        }
+
+        $transaction = $this->wallets->debit(
             $request->user(),
-            'sent',
-            trim($data['recipient']),
-            $data['provider'].' · '.$destinationType,
             $amount,
             $fee,
-            false,
+            [
+                'kind' => 'sent',
+                'category' => 'transfer',
+                'title' => trim($data['recipient']),
+                'detail' => $data['provider'].' · '.$destinationType,
+            ],
+            $counters,
+            'wallet.transfer',
         );
+
+        return $this->movementResponse($request->user(), $transaction, 201);
     }
 
     public function bill(Request $request): JsonResponse
@@ -78,74 +131,47 @@ class WalletController extends Controller
             'provider' => ['required', 'string', 'max:120'],
             'reference' => ['required', 'string', 'max:80'],
             'amount' => ['required', 'integer', 'min:1000', 'max:5000000'],
+            'category' => ['nullable', 'in:bill,government'],
         ]);
 
-        return $this->recordMovement(
-            $request->user(),
-            'bill',
-            trim($data['provider']),
-            'Sandbox bill payment · '.$this->mask($data['reference']),
-            (int) $data['amount'],
-            500,
-            false,
-        );
-    }
+        $amount = (int) $data['amount'];
+        $category = $data['category'] ?? 'bill';
+        $fee = 500;
+        $label = $category === 'government' ? 'Sandbox government payment' : 'Sandbox bill payment';
 
-    private function recordMovement(
-        User $user,
-        string $kind,
-        string $title,
-        string $detail,
-        int $amount,
-        int $fee,
-        bool $credit,
-    ): JsonResponse {
-        [$wallet, $transaction] = DB::transaction(function () use (
-            $user,
-            $kind,
-            $title,
-            $detail,
+        $transaction = $this->wallets->debit(
+            $request->user(),
             $amount,
             $fee,
-            $credit,
-        ): array {
-            $wallet = $this->walletFor($user, lock: true);
-            $total = $amount + $fee;
+            [
+                'kind' => 'bill',
+                'category' => $category,
+                'title' => trim($data['provider']),
+                'detail' => $label.' · '.$this->mask($data['reference']),
+            ],
+            [
+                ['account' => LedgerService::BILLER_CLEARING, 'side' => 'CREDIT', 'amount' => $amount],
+                ['account' => LedgerService::REVENUE_PLATFORM, 'side' => 'CREDIT', 'amount' => $fee],
+            ],
+            'wallet.bill',
+        );
 
-            if (! $credit && $wallet->balance < $total) {
-                throw ValidationException::withMessages([
-                    'amount' => ['Insufficient sandbox wallet balance for this amount and fee.'],
-                ]);
-            }
+        return $this->movementResponse($request->user(), $transaction, 201);
+    }
 
-            $wallet->balance += $credit ? $amount : -$total;
-            $wallet->save();
-
-            $transaction = $wallet->transactions()->create([
-                'kind' => $kind,
-                'title' => $title,
-                'detail' => $detail,
-                'amount' => $amount,
-                'fee' => $fee,
-                'status' => 'Simulated',
-            ]);
-
-            return [$wallet, $transaction];
-        });
+    private function movementResponse(User $user, WalletTransaction $transaction, int $status): JsonResponse
+    {
+        $wallet = $user->wallet()->firstOrCreate([], ['balance' => 0]);
 
         return response()->json([
             'transaction' => $this->serialize($transaction),
             'wallet' => ['balance' => $wallet->balance, 'currency' => 'TZS'],
-        ], 201);
+        ], $status);
     }
 
-    private function walletFor(User $user, bool $lock = false): Wallet
+    private function walletFor(User $user): Wallet
     {
-        $wallet = $user->wallet()->firstOrCreate([], ['balance' => 0]);
-
-        return $lock
-            ? Wallet::query()->whereKey($wallet->id)->lockForUpdate()->firstOrFail()
-            : $wallet;
+        return $user->wallet()->firstOrCreate([], ['balance' => 0]);
     }
 
     private function serialize(WalletTransaction $transaction): array
@@ -157,6 +183,7 @@ class WalletController extends Controller
             'amount' => $transaction->amount,
             'fee' => $transaction->fee,
             'kind' => $transaction->kind,
+            'category' => $transaction->category,
             'status' => $transaction->status,
             'date' => $transaction->created_at->format('d M Y, H:i'),
             'at' => $transaction->created_at->toIso8601String(),
@@ -165,7 +192,7 @@ class WalletController extends Controller
 
     private function mask(string $value): string
     {
-        $digits = preg_replace('/\\D/', '', $value) ?? '';
+        $digits = preg_replace('/\D/', '', $value) ?? '';
 
         return '••••'.substr($digits, -4);
     }

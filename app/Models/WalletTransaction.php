@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Attributes\Fillable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
-#[Fillable(['wallet_id', 'kind', 'title', 'detail', 'amount', 'fee', 'status'])]
+#[Fillable(['wallet_id', 'kind', 'category', 'title', 'detail', 'amount', 'fee', 'status'])]
 class WalletTransaction extends Model
 {
     protected function casts(): array
